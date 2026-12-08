@@ -12,8 +12,13 @@ sudo bash install.sh
 
 တပ်နေစဉ် Serial Key တောင်းရင် `keys.txt` ထဲက key တစ်ခုကို ထည့်ပါ။
 
-GitHub ကနေ one-line တပ်ချင်ရင် ဒီ folder ကို ကိုယ့် GitHub repo တင်ပြီး
-`install.sh` ထဲက `RAW_BASE` ကို ကိုယ့် repo link နဲ့ လဲပါ။
+GitHub ကနေ one-line တပ်ချင်ရင် `install.sh` ထဲက `RAW_BASE` က
+`KOKOWNER/kok-manager` အတိုင်း အဆင်သင့် ဖြစ်နေပါပြီ။
+
+⚠️ **သတိပြု:** `keys.txt` ကို GitHub မှာ ဘယ်တော့မှ မတင်ပါနဲ့ —
+serial key တွေ public ဖြစ်သွားမယ်။ `gh_publish.py` က `keys.txt` ကို
+တင်တာ မဟုတ်ဘူး (upload list မှာ မပါဘူး)၊ ဒါပေမဲ့ folder တစ်ခုလုံး
+manual တင်ရင် `keys.txt` ပါ ပါသွားနိုင်လို့ အရင် ဖယ်ထားပါ။
 
 ## သုံးနည်း
 
@@ -48,6 +53,53 @@ Protocol Manager ထဲက `[7] Install/View DNSTT (Port 53)`:
 - **View** – Connection Details ပြန်ပြ၊ **Uninstall** – service ဖျက် + systemd-resolved ပြန်ဖွင့်
 - dnstt-server binary ကို GitHub release ကနေ pre-compiled ဆွဲချ (မရှိသေးရင် source ကနေ တစ်ခါ build)
 
+## Orphan အကောင့် ပြန်သွင်း (Re-register)
+
+Linux မှာ အကောင့် ရှိနေပြီး managed list (`users.db`) မှာ မရှိရင် (ဥပမာ
+uninstall တုန်း အကောင့် မဖျက်ခဲ့ရင်):
+- Menu → **Create New User** → အဲဒီ username ရိုက်ရင် "Re-register this
+  user under KOK management? (y/n)" လို့ မေးတယ် — `y` ဆို password /
+  ရက် / limit / bandwidth အသစ် သတ်မှတ်ပြီး list ထဲ ပြန်သွင်းပေးတယ်။
+- Renew / Edit / Lock / Unlock လုပ်တုန်း အဲဒီ username ရိုက်ရင်လည်း
+  အတူတူ မေးပြီး ပြန်သွင်းပေးတယ်။
+- **Restore User Data** လုပ်တုန်း backup ထဲက user က Linux မှာ ရှိနေရင်
+  တစ်ယောက်ချင်း မေးပြီး backup က password/expiry နဲ့ ပြန်သွင်းပေးတယ်။
+- Uninstall လုပ်တုန်း အကောင့် မဖျက်ဘူးဆို `users.db` + `keys.txt` ကို
+  ချန်ထားပေးတယ် — ပြန် install ရင် အဲဒီ အကောင့်တွေ ဆက်ပြီး manage
+  လုပ်လို့ရတယ်။
+
+## Watchdog (အမြဲ run နေအောင်)
+
+- `kok-watchdog.sh` က ၅ မိနစ်တစ်ခါ (cron) + reboot တိုင်း run တယ်။
+- stunnel4 / nginx / sshd / X-UI တို့ကို `Restart=always` drop-in နဲ့
+  ထားပေးတယ် (unit file ကိုယ်တိုင် မပြင်ဘူး — upstream update က
+  ဖျက်လို့ မရဘူး)။ `systemctl disable <service>` လုပ်ထားရင် watchdog က
+  မထိဘူး — အဲဒါက ရပ်ချင်တဲ့အခါ သုံးတဲ့ escape hatch ပါ။
+- Enabled ဖြစ်ပြီး သေနေတဲ့ service ကို ပြန် run ပေးတယ်။ DNSTT သေနေပြီး
+  UDP :53 ကို တခြား process (systemd-resolved) က ယူထားရင် log မှာ
+  သတိပေးတယ် — restart လုပ်ရုံနဲ့ မရဘူး။
+- Torrent block ဖွင့်ထားရင် reboot ပြီးလည်း rule တွေ ပြန်ထည့်ပေးတယ်
+  (`/etc/kok-manager/torrent_block` file က ရည်ရွယ်ချက် မှတ်ထားတယ်)။
+
+## Pinned upstream versions
+
+Internet ကနေ ဆွဲတဲ့ binary/installer တိုင်း fixed version + checksum နဲ့
+စစ်ပြီးမှ သုံးတယ် (`kok-menu.sh` အပေါ်ပိုင်းက constants တွေ ကြည့်):
+- **X-UI:** 3x-ui `v3.12.0` — installer sha256 စစ်ပြီး run တယ်၊
+  installer ကိုယ်တိုင်လည်း release tarball checksum စစ်တယ်။
+- **badvpn:** tag `1.999.130` (commit `752c6b49…`) — checkout ပြီးရင်
+  commit id ပြန်စစ်တယ်၊ build ပြီးတဲ့ commit ကို
+  `/etc/kok-manager/badvpn.commit` မှာ မှတ်တယ်။
+  `BADVPN_COMMIT_OVERRIDE=<sha>` နဲ့ တခြား commit build လို့ရတယ်။
+- **udp-custom:** commit `c76058cd…` + sha256 စစ်။ amd64 ပဲ ရတယ် —
+  arm64 binary upstream မှာ မရှိလို့ cleanly ငြင်းတယ်။
+- **ZiVPN:** `udp-zivpn_1.4.9` + sha256 စစ် (amd64/arm64)။
+- **dnstt source fallback:** Mygod/dnstt commit `17aa1fed…` — prebuilt
+  binary (tools-v1 mirror) က checksum မရှိလို့ `-gen-key` smoke test နဲ့
+  စစ်တယ်။
+- **Go toolchain:** `1.22.12` + sha256 စစ်၊ install ပြီးရင်
+  `go version` ပြန်စစ်တယ်။
+
 ## Serial Key အသစ် ထုတ်နည်း (ပိုင်ရှင်အတွက်)
 
 ```bash
@@ -66,7 +118,9 @@ Key အသစ် ထွက်လာပြီး `/etc/kok-manager/keys.txt` မ�
 | `kok-expire.sh` | သက်တမ်းကုန် အကောင့် ရှင်းတာ (cron, နာရီတိုင်း) |
 | `kok-limit.sh` | multi-login limit စစ်တာ (cron, မိနစ်တိုင်း) |
 | `kok-genkey.sh` | serial key အသစ် ထုတ်တာ |
-| `keys.txt` | serial key စာရင်း (စတင်သုံးဖို့ key ၃ ခု ပါတယ်) |
+| `keys.txt` | serial key စာရင်း (စတင်သုံးဖို့ key ၃ ခု ပါတယ်) — ⚠️ GitHub မှာ ဘယ်တော့မှ မတင်ရ |
+| `kok-watchdog.sh` | service တွေ အမြဲ run နေအောင် စောင့်ကြည့်တာ (cron, ၅ မိနစ်တစ်ခါ + reboot) |
+| `wsproxy.go` | Websockets Proxy source (falconproxy-compatible, prebuilt မရရင် build လုပ်ဖို့) |
 
 ဒေတာက `/etc/kok-manager/users.db` မှာ root ပဲ ဖတ်လို့ရအောင် (600) သိမ်းတယ်။
 Log: `/var/log/kok-manager.log`
