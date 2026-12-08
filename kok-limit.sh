@@ -12,7 +12,35 @@ LOG_FILE="/var/log/kok-manager.log"
 BW_STATE="$CONF_DIR/bw.state"
 BW_LOCKED="$CONF_DIR/bw.locked"
 [ -f "$DB" ] || exit 0
+
+# --- locking (audit B2): hold the bw.state lock for the whole run so
+# kok-expire.sh and the menu cannot edit bw.state / bw.locked mid-run.
+# users.db is only READ here (expire and the menu rewrite it with an atomic
+# mv, so a read never sees a torn file); a user mid-update is simply
+# skipped for one minute. A lock that cannot be taken within 30 seconds
+# means this minute is skipped (the next minute retries).
+lock_acquire() { # lock_acquire <lockfile> <fd>
+    local lockfile="$1" fd="$2"
+    mkdir -p "$(dirname "$lockfile")" 2>/dev/null
+    eval "exec $fd>\"$lockfile\"" 2>/dev/null || return 1
+    if command -v flock >/dev/null 2>&1; then
+        flock -w 30 -x "$fd" 2>/dev/null || return 1
+    fi
+    return 0
+}
+lock_release() { # lock_release <fd>
+    local fd="$1"
+    if command -v flock >/dev/null 2>&1; then flock -u "$fd" 2>/dev/null; fi
+    eval "exec $fd>&-" 2>/dev/null
+    return 0
+}
+
+lock_acquire "$CONF_DIR/bw.state.lock" 8 || exit 0
 touch "$BW_STATE" "$BW_LOCKED" 2>/dev/null
+# snapshot bw.state under the lock: expire may edit the live file, but this
+# run must see one consistent copy
+bw_snapshot="$(mktemp)"
+cp "$BW_STATE" "$bw_snapshot" 2>/dev/null
 newstate="$(mktemp)"
 while IFS='|' read -r u _p _c _e lim _t bw; do
     [ -z "$u" ] && continue
@@ -39,8 +67,8 @@ while IFS='|' read -r u _p _c _e lim _t bw; do
     iptables -C OUTPUT -m owner --uid-owner "$uid" -m comment --comment "kokbw:$u" -j ACCEPT 2>/dev/null \
         || iptables -A OUTPUT -m owner --uid-owner "$uid" -m comment --comment "kokbw:$u" -j ACCEPT 2>/dev/null
     cur="$(iptables -L OUTPUT -v -x -n 2>/dev/null | grep -F "kokbw:$u" | head -1 | awk '{print $2}')"
-    last="$(awk -F'|' -v u="$u" '$1==u{print $2}' "$BW_STATE" 2>/dev/null | head -1)"
-    total="$(awk -F'|' -v u="$u" '$1==u{print $3}' "$BW_STATE" 2>/dev/null | head -1)"
+    last="$(awk -F'|' -v u="$u" '$1==u{print $2}' "$bw_snapshot" 2>/dev/null | head -1)"
+    total="$(awk -F'|' -v u="$u" '$1==u{print $3}' "$bw_snapshot" 2>/dev/null | head -1)"
     [ -z "$total" ] && total=0
     if [[ "$cur" =~ ^[0-9]+$ ]]; then
         if [ -z "$last" ]; then
@@ -72,4 +100,6 @@ while IFS='|' read -r u _p _c _e lim _t bw; do
 done < "$DB"
 mv "$newstate" "$BW_STATE" 2>/dev/null
 chmod 600 "$BW_STATE" "$BW_LOCKED" 2>/dev/null
+rm -f "$bw_snapshot"
+lock_release 8
 exit 0
