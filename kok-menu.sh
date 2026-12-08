@@ -24,6 +24,57 @@ chmod 600 "$DB" 2>/dev/null
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE" 2>/dev/null; }
 
+# ---------- pinned upstream releases / checksums ----------
+# Every binary or installer fetched from the internet is pinned to a fixed
+# release tag or commit and verified (sha256 / commit id) before it is used.
+# Values recorded 2026-12-08 from the upstream releases themselves:
+#  * 3x-ui tarball digests agree between the GitHub release API and the
+#    published <asset>.tar.gz.sha256 sidecar files.
+#  * udp-custom amd64 binary was downloaded at the pinned commit and hashed
+#    (ELF verified). No arm64 binary is published at that commit.
+#  * ZiVPN binaries were downloaded from the release and hashed (ELF verified).
+#  * Go 1.22.12 digests are from the official go.dev/dl/?mode=json&include=all.
+#  * badvpn tag 1.999.130 -> commit below (git ls-remote, 2026-12-08).
+#  * dnstt commit is the latest Mygod/dnstt commit (2025-12-31).
+# To move to a newer upstream version, update the tag/commit AND the hash
+# together; never change one without the other.
+KOK_GO_VERSION="1.22.12"
+KOK_GO_SHA256_AMD64="4fa4f869b0f7fc6bb1eb2660e74657fbf04cdd290b5aef905585c86051b34d43"
+KOK_GO_SHA256_ARM64="fd017e647ec28525e86ae8203236e0653242722a7436929b1f775744e26278e7"
+DNSTT_SRC_COMMIT="17aa1fed864cd5493e3d09a14df1b8b5cc1df123"
+BADVPN_TAG="1.999.130"
+BADVPN_COMMIT="752c6b492bc6866e8af8313a6e348d5e0370fe1f"
+UDPCUSTOM_COMMIT="c76058cd37c1516b1c869e8ef45cdc952441b962"
+UDPCUSTOM_SHA256_AMD64="2a1b5584c7947feb5a02e847e09795751024f63ce7137a353c2b9c2a4282d636"
+ZIVPN_TAG="udp-zivpn_1.4.9"
+ZIVPN_SHA256_AMD64="df6658c195882ff2f6cefb44050e8cb2c238ceb2b6e3fbefb931698f4f0519cb"
+ZIVPN_SHA256_ARM64="1bc3f0a46db2b4a4771dd08e68e2134c55d7c48874334ed7bba512d983bfa83a"
+XUI_VERSION="v3.12.0"
+XUI_INSTALLER_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/v3.12.0/install.sh"
+XUI_INSTALLER_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
+XUI_SHA256_AMD64="1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2"
+XUI_SHA256_ARM64="0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3"
+XUI_SHA256_386="fa72e099d90cff70c4b4cd33b84b532341f5b6e3a8b6c620e985957fac574195"
+XUI_SHA256_ARMV5="50111b11f222fdbe814a0b710e89b7091ce193cd88191ef444f13952469b01c3"
+XUI_SHA256_ARMV6="1be1de9e57bc143547a74e59a88fa34ebd794ab5d08c1ad0f87d2cf2b51bd851"
+
+verify_sha256() { # verify_sha256 <file> <expected-hex> ; deletes the file on mismatch
+    local file="$1" expected="$2" actual
+    [ -f "$file" ] || return 1
+    actual="$(sha256sum "$file" 2>/dev/null | awk '{print $1}')"
+    if [ "$actual" = "$expected" ]; then return 0; fi
+    echo -e "${R}Checksum mismatch for $(basename "$file"): expected $expected, got ${actual:-none}.${N}" >&2
+    rm -f "$file"
+    return 1
+}
+
+verify_elf() { # verify_elf <file> : non-empty + ELF magic (binaries with no published checksum)
+    local file="$1" magic
+    [ -s "$file" ] || return 1
+    magic="$(head -c 4 "$file" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    [ "$magic" = "7f454c46" ]
+}
+
 # ---------- activation ----------
 key_hash() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
 
@@ -71,17 +122,68 @@ rand_pass() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }
 
 valid_username() { [[ "$1" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{2,31}$ ]]; }
 
+# ---------- file locking (audit B2) ----------
+# users.db is written by the menu and by kok-expire.sh (hourly) and read by
+# kok-limit.sh (every minute). A plain append + expire's read-rewrite could
+# silently drop a just-created user. All writers take the exclusive lock on
+# $DB_LOCK; readers rely on the atomic mv/append (never a torn file).
+# bw.state / bw.locked have their own lock ($BW_LOCK), held by kok-limit.sh
+# for its whole run and by kok-expire.sh / bw_state_clean for their edits.
+# Lock order is always DB first, then BW - and the two are never nested.
+DB_LOCK="$CONF_DIR/users.db.lock"
+BW_LOCK="$CONF_DIR/bw.state.lock"
+
+lock_acquire() { # lock_acquire <lockfile> <fd> [x|s] ; best-effort if flock is missing
+    local lockfile="$1" fd="$2" mode="${3:-x}"
+    mkdir -p "$(dirname "$lockfile")" 2>/dev/null
+    eval "exec $fd>\"$lockfile\"" 2>/dev/null || return 1
+    if command -v flock >/dev/null 2>&1; then
+        # wait up to 60s: kok-expire.sh can hold the lock while deleting
+        # expired users; a lock wedged longer than that is a real problem
+        if [ "$mode" = "s" ]; then flock -w 60 -s "$fd" 2>/dev/null || return 1
+        else flock -w 60 -x "$fd" 2>/dev/null || return 1; fi
+    fi
+    return 0
+}
+
+lock_release() { # lock_release <fd>
+    local fd="$1"
+    if command -v flock >/dev/null 2>&1; then flock -u "$fd" 2>/dev/null; fi
+    eval "exec $fd>&-" 2>/dev/null
+    return 0
+}
+
 db_get() { grep -F "$1|" "$DB" 2>/dev/null | head -1; }
 
-db_remove() {
+_db_remove() {
     grep -vF "$1|" "$DB" > "$DB.tmp" 2>/dev/null || true
     mv "$DB.tmp" "$DB"; chmod 600 "$DB"
 }
 
-db_add() { echo "$1|$2|$3|$4|$5|$6|${7:-0}" >> "$DB"; chmod 600 "$DB"; }
+_db_add() { echo "$1|$2|$3|$4|$5|$6|${7:-0}" >> "$DB"; chmod 600 "$DB"; }
+
+db_remove() {
+    lock_acquire "$DB_LOCK" 9 x || return 1
+    _db_remove "$1"
+    lock_release 9
+}
+
+db_add() {
+    lock_acquire "$DB_LOCK" 9 x || return 1
+    _db_add "$@"
+    lock_release 9
+}
+
+db_append_line() { # db_append_line <full-db-line> : locked raw append (restore)
+    lock_acquire "$DB_LOCK" 9 x || return 1
+    printf '%s\n' "$1" >> "$DB"; chmod 600 "$DB"
+    lock_release 9
+}
 
 db_update() { # user pass created expiry limit type bwgb
-    db_remove "$1"; db_add "$1" "$2" "$3" "$4" "$5" "$6" "${7:-0}"
+    lock_acquire "$DB_LOCK" 9 x || return 1
+    _db_remove "$1"; _db_add "$1" "$2" "$3" "$4" "$5" "$6" "${7:-0}"
+    lock_release 9
 }
 
 BW_STATE="$CONF_DIR/bw.state"
@@ -101,8 +203,10 @@ bw_rule_del() {
 }
 
 bw_state_clean() {
+    lock_acquire "$BW_LOCK" 8 x || return 0
     [ -f "$BW_STATE" ] && sed -i "/^$1|/d" "$BW_STATE"
     [ -f "$BW_LOCKED" ] && sed -i "/^$1$/d" "$BW_LOCKED"
+    lock_release 8
     return 0
 }
 
@@ -230,13 +334,57 @@ header() {
 section() { echo -e "${M}═══════ ✦ ${W}$1${M} ✦ ═══════${N}"; }
 
 # ---------- account actions ----------
+reregister_account() { # $1 = username that exists in Linux but not in users.db
+    # Teacher v1.0.5 behaviour: re-register an orphan account under KOK
+    # management with a fresh password / expiry / limit / bandwidth.
+    # All user-facing output goes to stderr: pick_user captures this
+    # function's stdout, so nothing but the exit status may reach stdout.
+    local u="$1" p d lim bw now exp expdate
+    [ -n "$u" ] || return 1
+    id "$u" >/dev/null 2>&1 || return 1
+    [ -z "$(db_get "$u")" ] || return 1
+    read -rp "🔑 Enter password (or press Enter for auto-generated): " p
+    [ -z "$p" ] && p="$(rand_pass 10)"
+    read -rp "📅 Enter account duration (in days): " d
+    [[ "$d" =~ ^[0-9]+$ ]] && [ "$d" -gt 0 ] || { echo -e "${R}Invalid days.${N}" >&2; return 1; }
+    read -rp "📊 Enter simultaneous connection limit [1]: " lim; lim="${lim:-1}"
+    [[ "$lim" =~ ^[0-9]+$ ]] || { echo -e "${R}Invalid limit.${N}" >&2; return 1; }
+    read -rp "📦 Enter bandwidth limit in GB (0 = unlimited) [0]: " bw; bw="${bw:-0}"
+    [[ "$bw" =~ ^[0-9]+$ ]] || { echo -e "${R}Invalid bandwidth limit.${N}" >&2; return 1; }
+    now=$(date +%s); exp=$(( now + d*86400 )); expdate="$(date -d "@$exp" '+%Y-%m-%d')"
+    echo "$u:$p" | chpasswd
+    chage -E "$expdate" -m 0 -M 99999 -I -1 "$u"
+    db_add "$u" "$p" "$now" "$exp" "$lim" "premium" "$bw"
+    bw_rule_add "$u"
+    log "RE-REGISTER user=$u days=$d limit=$lim bw=${bw}GB"
+    echo -e "${G}✅ User '$u' re-registered under KOK management!${N}" >&2
+    echo -e " - 👤 Username: ${G}$u${N}  🔑 Password: ${G}$p${N}  📅 Expires: ${G}$expdate${N}" >&2
+    return 0
+}
+
 create_account() {
     echo -e "${M}--- ✨ Create New SSH User ---${N}"
     local u p d lim bw now exp expdate yn
     read -rp "👉 Enter username (or '0' to cancel): " u
     if [ -z "$u" ] || [ "$u" = "0" ]; then echo "Cancelled."; press_enter; return; fi
     if ! valid_username "$u"; then echo -e "${R}Invalid username (3-32 chars, start with a letter or _, then letters 0-9 _ -).${N}"; press_enter; return; fi
-    if id "$u" >/dev/null 2>&1; then echo -e "${R}User '$u' already exists.${N}"; press_enter; return; fi
+    if id "$u" >/dev/null 2>&1; then
+        if [ -n "$(db_get "$u")" ]; then
+            echo -e "${R}User '$u' already exists (managed).${N}"; press_enter; return
+        fi
+        echo -e "${Y}User '$u' already exists on this server but is not in the managed list (orphan).${N}"
+        read -rp "Re-register this user under KOK management? (y/n): " yn
+        if [ "$yn" = "y" ] || [ "$yn" = "Y" ]; then
+            if reregister_account "$u"; then
+                echo
+                read -rp "👉 Do you want to generate a client connection config for this user? (y/n): " yn
+                if [ "$yn" = "y" ] || [ "$yn" = "Y" ]; then print_client_config "$u"; fi
+            fi
+            press_enter; return
+        else
+            echo "Left untouched."; press_enter; return
+        fi
+    fi
     read -rp "🔑 Enter password (or press Enter for auto-generated): " p
     [ -z "$p" ] && p="$(rand_pass 10)"
     read -rp "📅 Enter account duration (in days): " d
@@ -293,6 +441,22 @@ pick_user() {
         echo "${users[$((sel-1))]}"
     elif [ -n "$(db_get "$sel")" ]; then
         echo "$sel"
+    elif id "$sel" >/dev/null 2>&1; then
+        # Linux account exists but is not managed yet (orphan): offer to
+        # re-register it first, so renew / edit / lock / delete can use it.
+        echo -e "${Y}User '$sel' exists on this server but is not in the managed list.${N}" >&2
+        local _yn
+        read -rp "Re-register '$sel' under KOK management? (y/n): " _yn
+        if [ "$_yn" = "y" ] || [ "$_yn" = "Y" ]; then
+            if reregister_account "$sel"; then
+                echo "$sel"
+            else
+                echo ""
+            fi
+        else
+            echo -e "Left untouched." >&2
+            echo ""
+        fi
     else
         echo ""
     fi
@@ -509,21 +673,58 @@ dnstt_install_go() {
         apt-get install -y -qq golang-go git >/dev/null 2>&1
     fi
     command -v go >/dev/null 2>&1 && return 0
-    local arch tb
-    case "$(uname -m)" in x86_64) arch="amd64";; aarch64|arm64) arch="arm64";; *) arch="amd64";; esac
+    local arch tb expect url ok=0
+    case "$(uname -m)" in
+        x86_64) arch="amd64"; expect="$KOK_GO_SHA256_AMD64" ;;
+        aarch64|arm64) arch="arm64"; expect="$KOK_GO_SHA256_ARM64" ;;
+        *) arch="amd64"; expect="$KOK_GO_SHA256_AMD64" ;;
+    esac
     tb="$(mktemp -d)/go.tar.gz"
-    curl -fsSL --max-time 300 "https://go.dev/dl/go1.22.12.linux-$arch.tar.gz" -o "$tb" 2>/dev/null \
-        || curl -fsSL --max-time 300 "https://dl.google.com/go/go1.22.12.linux-$arch.tar.gz" -o "$tb" 2>/dev/null \
-        || return 1
+    for url in "https://go.dev/dl/go${KOK_GO_VERSION}.linux-$arch.tar.gz" \
+               "https://dl.google.com/go/go${KOK_GO_VERSION}.linux-$arch.tar.gz"; do
+        rm -f "$tb"
+        if curl -fsSL --max-time 300 "$url" -o "$tb" 2>/dev/null && verify_sha256 "$tb" "$expect"; then
+            ok=1; break
+        fi
+        echo -e "${Y}Go download from $url failed or checksum mismatch - trying the next mirror...${N}"
+    done
+    [ "$ok" = "1" ] || return 1
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "$tb" 2>/dev/null || return 1
     ln -sf /usr/local/go/bin/go /usr/local/bin/go 2>/dev/null
     export PATH="$PATH:/usr/local/go/bin"
-    command -v go >/dev/null 2>&1
+    command -v go >/dev/null 2>&1 || return 1
+    # functional check: the extracted toolchain must report the pinned version
+    go version 2>/dev/null | grep -q "go${KOK_GO_VERSION}" \
+        || { echo -e "${R}Go version mismatch (expected go${KOK_GO_VERSION}).${N}"; return 1; }
+    return 0
+}
+
+dnstt_binary_ok() { # smoke test: ELF + the binary must run -gen-key and emit 64-hex keys
+    [ -x "$DNSTT_BIN" ] || return 1
+    verify_elf "$DNSTT_BIN" || return 1
+    local tmp k p
+    tmp="$(mktemp -d)"
+    "$DNSTT_BIN" -gen-key -privkey-file "$tmp/k" -pubkey-file "$tmp/p" >/dev/null 2>&1
+    k="$(cat "$tmp/k" 2>/dev/null)"; p="$(cat "$tmp/p" 2>/dev/null)"
+    rm -rf "$tmp"
+    [[ "$k" =~ ^[0-9a-f]{64}$ ]] && [[ "$p" =~ ^[0-9a-f]{64}$ ]]
+}
+
+dnstt_clone_pinned() { # $1 = dest dir; clone Mygod/dnstt (fallback gharib-uk) at DNSTT_SRC_COMMIT
+    local dest="$1" repo
+    for repo in https://github.com/Mygod/dnstt.git https://github.com/gharib-uk/dnstt.git; do
+        rm -rf "$dest"
+        git clone -q "$repo" "$dest" 2>/dev/null || continue
+        ( cd "$dest" && git checkout -q "$DNSTT_SRC_COMMIT" 2>/dev/null ) || continue
+        [ "$(cd "$dest" && git rev-parse HEAD 2>/dev/null)" = "$DNSTT_SRC_COMMIT" ] && return 0
+    done
+    return 1
 }
 
 dnstt_ensure_binary() {
-    [ -x "$DNSTT_BIN" ] && return 0
+    [ -x "$DNSTT_BIN" ] && dnstt_binary_ok && return 0
+    rm -f "$DNSTT_BIN"
     local arch=""
     case "$(uname -m)" in x86_64) arch="amd64";; aarch64|arm64) arch="arm64";; esac
     echo -e "${C}📥 Downloading pre-compiled DNSTT server binary...${N}"
@@ -531,20 +732,24 @@ dnstt_ensure_binary() {
     if [ -n "$arch" ]; then
         curl -fsSL --max-time 180 "$DNSTT_REL/dnstt-server-linux-$arch" -o "$DNSTT_BIN" 2>/dev/null && chmod +x "$DNSTT_BIN"
     fi
-    if [ -x "$DNSTT_BIN" ]; then echo -e "${G}DNSTT server binary ready.${N}"; return 0; fi
+    # The tools-v1 mirror publishes no checksum, so the binary is verified by
+    # a functional smoke test instead (ELF + real -gen-key run).
+    if [ -x "$DNSTT_BIN" ] && dnstt_binary_ok; then
+        echo -e "${G}DNSTT server binary ready.${N}"; return 0
+    fi
     rm -f "$DNSTT_BIN"
-    echo -e "${Y}Pre-compiled binary is not published yet - building from source instead (one-time, a few minutes)...${N}"
+    echo -e "${Y}Pre-compiled binary is not available - building from source instead (one-time, a few minutes)...${N}"
     if command -v apt-get >/dev/null 2>&1 && ! command -v git >/dev/null 2>&1; then
         apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git >/dev/null 2>&1
     fi
     dnstt_install_go || { echo -e "${R}Could not install Go. Check the network and try again.${N}"; return 1; }
     local tmp; tmp="$(mktemp -d)"
-    git clone -q --depth 1 https://github.com/Mygod/dnstt.git "$tmp/dnstt" 2>/dev/null \
-        || git clone -q --depth 1 https://github.com/gharib-uk/dnstt "$tmp/dnstt" 2>/dev/null \
-        || { rm -rf "$tmp"; echo -e "${R}Could not download the dnstt source.${N}"; return 1; }
+    dnstt_clone_pinned "$tmp/dnstt" \
+        || { rm -rf "$tmp"; echo -e "${R}Could not download the dnstt source at the pinned commit ${DNSTT_SRC_COMMIT}.${N}"; return 1; }
     ( cd "$tmp/dnstt/dnstt-server" && go build -o "$DNSTT_BIN" . ) >/dev/null 2>&1
     rm -rf "$tmp"
     [ -x "$DNSTT_BIN" ] || { echo -e "${R}dnstt-server build failed.${N}"; return 1; }
+    dnstt_binary_ok || { echo -e "${R}Built dnstt-server failed its smoke test.${N}"; rm -f "$DNSTT_BIN"; return 1; }
     echo -e "${G}dnstt-server built and ready.${N}"
     return 0
 }
@@ -836,6 +1041,42 @@ EOF
     systemctl enable kok-dtproxy.service >/dev/null 2>&1
 }
 
+dnstt_choose_key() {
+    # Prints a DNSTT private key (64-hex) to stdout, or nothing on cancel/fail.
+    # The caller captures stdout (priv="$(dnstt_choose_key)"), so every prompt
+    # and progress message here MUST go to stderr, never stdout.
+    # Order: reuse the DNSTT key if one exists, else offer to generate a fresh
+    # one with the same -gen-key flow dnstt_setup uses. The existing fallback
+    # (DT Proxy reusing the DNSTT key) is untouched - this only fixes the
+    # standalone path where no DNSTT key exists yet.
+    if [ -f "$DNSTT_DIR/server.key" ]; then
+        cat "$DNSTT_DIR/server.key" 2>/dev/null
+        return 0
+    fi
+    echo -e "${Y}No DNSTT private key exists yet.${N}" >&2
+    local ans
+    read -rp "Generate a new DNSTT key for DT Proxy? (y/n): " ans
+    if [ "$ans" != "y" ] && [ "$ans" != "Y" ]; then return 1; fi
+    dnstt_ensure_binary >&2 || { echo -e "${R}dnstt-server is not available, cannot generate a key.${N}" >&2; return 1; }
+    local tmp priv out
+    tmp="$(mktemp -d)"
+    "$DNSTT_BIN" -gen-key -privkey-file "$tmp/server.key" -pubkey-file "$tmp/server.pub" >/dev/null 2>&1
+    if [ -s "$tmp/server.key" ]; then
+        priv="$(cat "$tmp/server.key")"
+    else
+        # fallback: parse the keys the binary prints without file args
+        out="$("$DNSTT_BIN" -gen-key 2>/dev/null)"
+        priv="$(printf '%s' "$out" | awk '/privkey/{print $2}' | head -1)"
+    fi
+    rm -rf "$tmp"
+    if [[ "$priv" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s' "$priv"
+        return 0
+    fi
+    echo -e "${R}Key generation failed.${N}" >&2
+    return 1
+}
+
 dtproxy_setup() {
     echo -e "${Y}--- DT PROXY SETUP (direct DNSTT endpoint) ---${N}"
     echo -e "${W}This runs a SECOND dnstt endpoint on its own UDP port, for clients${N}"
@@ -934,18 +1175,36 @@ apt_install() {
 badvpn_install() {
     echo -e "${Y}--- Installing badvpn (UDP 7300) ---${N}"
     if [ -x /usr/local/bin/badvpn-udpgw ]; then echo -e "${G}badvpn-udpgw is already installed.${N}"; press_enter; return; fi
-    echo "Installing build tools and compiling badvpn (one-time, a few minutes)..."
+    echo "Installing build tools and compiling badvpn $BADVPN_TAG (pinned, one-time, a few minutes)..."
     apt_install build-essential cmake git pkg-config libnspr4-dev libnss3-dev
     local tmp; tmp="$(mktemp -d)"
-    git clone -q --depth 1 https://github.com/ambrop72/badvpn.git "$tmp/badvpn" 2>/dev/null \
-        || { rm -rf "$tmp"; echo -e "${R}Download failed.${N}"; press_enter; return; }
+    # No prebuilt badvpn mirror exists, so the source is pinned to a fixed
+    # tag + commit and verified after checkout. To build a different commit,
+    # set BADVPN_COMMIT_OVERRIDE=<full-40-hex-sha> before running the menu.
+    local want="${BADVPN_COMMIT_OVERRIDE:-$BADVPN_COMMIT}" got=""
+    if [ -n "${BADVPN_COMMIT_OVERRIDE:-}" ]; then
+        git clone -q https://github.com/ambrop72/badvpn.git "$tmp/badvpn" 2>/dev/null \
+            || { rm -rf "$tmp"; echo -e "${R}Download failed.${N}"; press_enter; return; }
+        ( cd "$tmp/badvpn" && git checkout -q "$want" 2>/dev/null ) \
+            || { rm -rf "$tmp"; echo -e "${R}Cannot check out badvpn commit $want.${N}"; press_enter; return; }
+    else
+        git clone -q --depth 1 --branch "$BADVPN_TAG" https://github.com/ambrop72/badvpn.git "$tmp/badvpn" 2>/dev/null \
+            || { rm -rf "$tmp"; echo -e "${R}Download failed.${N}"; press_enter; return; }
+    fi
+    got="$(cd "$tmp/badvpn" && git rev-parse HEAD 2>/dev/null)"
+    if [ "$got" != "$want" ]; then
+        rm -rf "$tmp"; echo -e "${R}badvpn source is not the pinned commit (got ${got:-none}, want $want) - refusing to build.${N}"; press_enter; return
+    fi
     mkdir -p "$tmp/badvpn/build"
     ( cd "$tmp/badvpn/build" && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_TUN2SOCKS=OFF -DBUILD_CLIENT=OFF -DBUILD_FLOODER=OFF >/dev/null 2>&1 \
         && make -j"$(nproc)" badvpn-udpgw >/dev/null 2>&1 )
     if [ ! -f "$tmp/badvpn/build/udpgw/badvpn-udpgw" ]; then
         rm -rf "$tmp"; echo -e "${R}Build failed.${N}"; press_enter; return
     fi
+    verify_elf "$tmp/badvpn/build/udpgw/badvpn-udpgw" \
+        || { rm -rf "$tmp"; echo -e "${R}Built badvpn-udpgw is not a valid binary.${N}"; press_enter; return; }
     cp "$tmp/badvpn/build/udpgw/badvpn-udpgw" /usr/local/bin/badvpn-udpgw
+    printf '%s\n' "$got" > "$CONF_DIR/badvpn.commit"; chmod 600 "$CONF_DIR/badvpn.commit" 2>/dev/null
     rm -rf "$tmp"
     cat > /etc/systemd/system/badvpn-udpgw.service <<'EOF'
 [Unit]
@@ -982,12 +1241,14 @@ udpcustom_install() {
     echo -e "${Y}--- Installing udp-custom ---${N}"
     if [ -x /root/udp/udp-custom ]; then echo -e "${G}udp-custom is already installed.${N}"; press_enter; return; fi
     if [ "$(uname -m)" != "x86_64" ]; then
-        echo -e "${R}Upstream udp-custom only publishes an amd64 binary - this server is $(uname -m).${N}"; press_enter; return
+        echo -e "${R}Upstream udp-custom only publishes an amd64 binary (no arm64 binary at the pinned commit) - this server is $(uname -m).${N}"; press_enter; return
     fi
     mkdir -p /root/udp
-    echo "Downloading udp-custom binary (upstream: github.com/http-custom/udp-custom)..."
-    curl -fsSL --max-time 120 "https://raw.githubusercontent.com/http-custom/udp-custom/main/bin/udp-custom-linux-amd64" -o /root/udp/udp-custom \
+    echo "Downloading udp-custom binary (pinned commit ${UDPCUSTOM_COMMIT:0:12}, upstream: github.com/http-custom/udp-custom)..."
+    curl -fsSL --max-time 120 "https://raw.githubusercontent.com/http-custom/udp-custom/${UDPCUSTOM_COMMIT}/bin/udp-custom-linux-amd64" -o /root/udp/udp-custom \
         || { echo -e "${R}Download failed.${N}"; press_enter; return; }
+    verify_sha256 /root/udp/udp-custom "$UDPCUSTOM_SHA256_AMD64" \
+        || { echo -e "${R}udp-custom checksum mismatch - refusing to install.${N}"; press_enter; return; }
     chmod +x /root/udp/udp-custom
     cat > /root/udp/config.json <<'EOF'
 {
@@ -1059,6 +1320,9 @@ EOF
         sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4
         grep -q '^ENABLED=' /etc/default/stunnel4 || echo 'ENABLED=1' >> /etc/default/stunnel4
     fi
+    systemctl enable stunnel4 2>/dev/null || true
+    # Restart=always override (kok-watchdog.sh --ensure-only, best-effort)
+    if [ -x "$BASE_DIR/kok-watchdog.sh" ]; then bash "$BASE_DIR/kok-watchdog.sh" --ensure-only >/dev/null 2>&1; fi
     systemctl restart stunnel4 2>/dev/null || service stunnel4 restart 2>/dev/null
     sleep 1
     if port_busy 444; then
@@ -1068,7 +1332,7 @@ EOF
 }
 
 ssltunnel_uninstall() {
-    rm -f /etc/stunnel/kok.conf /etc/stunnel/kok.pem
+    rm -f /etc/stunnel/kok.conf /etc/stunnel/kok.pem /etc/stunnel/kok.key /etc/stunnel/kok.crt
     systemctl restart stunnel4 2>/dev/null
     echo -e "${G}SSL Tunnel removed.${N}"; log "SSLTUNNEL uninstall"; press_enter
 }
@@ -1076,7 +1340,7 @@ ssltunnel_uninstall() {
 # --- Websockets Proxy (falconproxy profiles) ---
 wsproxy_install() {
     echo -e "${M}--- 🦅 Installing Websockets Proxy ---${N}"
-    echo -e "${C}🌐 Fetching available versions from GitHub...${N}"
+    echo -e "${C}Choose a Websockets Proxy profile (built-in versions):${N}"
     echo
     echo "Select a version to install:"
     echo -e "  ${C}[ 1]${N} v1.2-RustFast"
@@ -1201,6 +1465,8 @@ server {
 EOF
         if nginx -t 2>/dev/null; then
             systemctl enable --now nginx >/dev/null 2>&1; systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+            # Restart=always override (kok-watchdog.sh --ensure-only, best-effort)
+            if [ -x "$BASE_DIR/kok-watchdog.sh" ]; then bash "$BASE_DIR/kok-watchdog.sh" --ensure-only >/dev/null 2>&1; fi
             echo -e "${G}SUCCESS: Nginx Proxy is active on 80/443 -> Websockets Proxy port $wsport.${N}"
             log "NGINX install backend=$wsport"
         else echo -e "${R}nginx config test failed - run: nginx -t${N}"; fi
@@ -1229,15 +1495,17 @@ EOF
 zivpn_install() {
     echo -e "${Y}--- Installing ZiVPN (UDP 5667) ---${N}"
     if [ -x /usr/local/bin/zivpn ]; then echo -e "${G}ZiVPN is already installed.${N}"; press_enter; return; fi
-    local asset
+    local asset expect=""
     case "$(uname -m)" in
-        x86_64) asset="udp-zivpn-linux-amd64" ;;
-        aarch64|arm64) asset="udp-zivpn-linux-arm64" ;;
+        x86_64) asset="udp-zivpn-linux-amd64"; expect="$ZIVPN_SHA256_AMD64" ;;
+        aarch64|arm64) asset="udp-zivpn-linux-arm64"; expect="$ZIVPN_SHA256_ARM64" ;;
         *) echo -e "${R}Unsupported architecture: $(uname -m)${N}"; press_enter; return ;;
     esac
-    echo "Downloading ZiVPN server binary..."
-    curl -fsSL --max-time 180 "https://github.com/zahidbd2/udp-zivpn/releases/download/udp-zivpn_1.4.9/$asset" -o /usr/local/bin/zivpn \
+    echo "Downloading ZiVPN server binary (pinned release ${ZIVPN_TAG})..."
+    curl -fsSL --max-time 180 "https://github.com/zahidbd2/udp-zivpn/releases/download/${ZIVPN_TAG}/$asset" -o /usr/local/bin/zivpn \
         || { echo -e "${R}Download failed.${N}"; press_enter; return; }
+    verify_sha256 /usr/local/bin/zivpn "$expect" \
+        || { echo -e "${R}ZiVPN checksum mismatch - refusing to install.${N}"; press_enter; return; }
     chmod +x /usr/local/bin/zivpn
     mkdir -p /etc/zivpn
     local pwlist pwjson
@@ -1303,18 +1571,29 @@ xui_install() {
     if systemctl list-unit-files 2>/dev/null | grep -q '^x-ui\.service' || [ -d /usr/local/x-ui ]; then
         echo -e "${G}X-UI Panel is already installed.${N}"; press_enter; return
     fi
-    echo -e "${W}This downloads and runs the OFFICIAL 3x-ui installer (mhsanaei/3x-ui on GitHub, via jsDelivr CDN).${N}"
+    echo -e "${W}This downloads and runs the OFFICIAL 3x-ui installer (mhsanaei/3x-ui on GitHub).${N}"
+    echo -e "${W}Pinned version ${XUI_VERSION} - the installer is checksum-verified before it runs,${N}"
+    echo -e "${W}and the installer itself verifies the release tarball checksum.${N}"
     echo -e "${W}It will ask you for a port / username / password - answer on screen.${N}"
     read -rp "Continue? [y/N]: " ans
     [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "Cancelled."; press_enter; return; }
     local xui_tmp; xui_tmp="$(mktemp)"
-    if curl -Ls --max-time 120 "https://cdn.jsdelivr.net/gh/mhsanaei/3x-ui@master/install.sh" -o "$xui_tmp"; then
-        bash "$xui_tmp"
-    else
+    if ! curl -fsSL --max-time 120 "$XUI_INSTALLER_URL" -o "$xui_tmp"; then
         echo -e "${R}Could not download the X-UI installer.${N}"
+        rm -f "$xui_tmp"; press_enter; return
     fi
+    if ! verify_sha256 "$xui_tmp" "$XUI_INSTALLER_SHA256"; then
+        echo -e "${R}X-UI installer checksum mismatch - refusing to run it.${N}"
+        rm -f "$xui_tmp"; log "XUI install REFUSED (installer checksum)"; press_enter; return
+    fi
+    echo -e "${G}Installer checksum verified (${XUI_VERSION}).${N}"
+    bash "$xui_tmp" "$XUI_VERSION"
     rm -f "$xui_tmp"
-    log "XUI install attempted"
+    # The panel unit belongs to the 3x-ui installer: give it Restart=always
+    # via a drop-in (kok-watchdog.sh) and apply it now.
+    if [ -x "$BASE_DIR/kok-watchdog.sh" ]; then bash "$BASE_DIR/kok-watchdog.sh" --ensure-only >/dev/null 2>&1; fi
+    if systemctl is-active --quiet x-ui 2>/dev/null; then systemctl restart x-ui 2>/dev/null; fi
+    log "XUI install attempted version=$XUI_VERSION"
     press_enter
 }
 
@@ -1460,13 +1739,18 @@ block_torrent() {
     echo -e " ${W}[0]${N} Back"
     read -rp " Choose: " bc
     case "$bc" in
-        1) torrent_on; log "TORRENT block on"
+        1) torrent_on
            if [ "$(torrent_status)" = "ON" ]; then
+               # remember the intent: iptables rules vanish on reboot, the
+               # watchdog (kok-watchdog.sh) re-applies them from this file
+               touch "$CONF_DIR/torrent_block" 2>/dev/null
+               log "TORRENT block on"
                echo -e "${G}Torrent blocking enabled (BitTorrent string rules in FORWARD/OUTPUT).${N}"
            else
+               rm -f "$CONF_DIR/torrent_block"
                echo -e "${R}Rules could not be added - iptables is not available/permitted on this server.${N}"
            fi ;;
-        2) torrent_off; log "TORRENT block off"
+        2) torrent_off; rm -f "$CONF_DIR/torrent_block"; log "TORRENT block off"
            if [ "$(torrent_status)" = "OFF" ]; then
                echo -e "${G}Torrent blocking disabled.${N}"
            else
@@ -1654,20 +1938,43 @@ restore_accounts() {
     tar -xzf "$f" -C "$tmp" 2>/dev/null || { echo -e "${R}Cannot read backup.${N}"; rm -rf "$tmp"; press_enter; return; }
     local rdb="$tmp/etc/kok-manager/users.db"
     [ -f "$rdb" ] || { echo -e "${R}No users.db in backup.${N}"; rm -rf "$tmp"; press_enter; return; }
-    local restored=0 skipped=0
-    while IFS='|' read -r u p _c e l _t; do
+    local restored=0 skipped=0 rereg=0
+    # The backup is read on fd 3 so the re-register prompts below can still
+    # read the operator's answers from the terminal (stdin).
+    lock_acquire "$DB_LOCK" 9 x || { echo -e "${R}Could not lock the user database.${N}"; rm -rf "$tmp"; press_enter; return; }
+    while IFS='|' read -r u p _c e l _t <&3; do
         [ -z "$u" ] && continue
-        if id "$u" >/dev/null 2>&1; then skipped=$((skipped+1)); continue; fi
+        if id "$u" >/dev/null 2>&1; then
+            if [ -n "$(db_get "$u")" ]; then skipped=$((skipped+1)); continue; fi
+            # orphan Linux account: offer to re-register it from the backup
+            echo -e "${Y}User '$u' exists on this server but is not in the managed list.${N}"
+            local _yn
+            read -rp "Re-register '$u' from this backup (password/expiry from backup)? (y/n): " _yn
+            if [ "$_yn" = "y" ] || [ "$_yn" = "Y" ]; then
+                echo "$u:$p" | chpasswd
+                chage -E "$(date -d "@$e" '+%Y-%m-%d')" -m 0 -M 99999 -I -1 "$u"
+                grep -F "$u|" "$rdb" >> "$DB"
+                bw_rule_add "$u"
+                rereg=$((rereg+1))
+                log "RESTORE-REREGISTER user=$u"
+            else
+                echo "Left untouched."
+                skipped=$((skipped+1))
+            fi
+            continue
+        fi
         useradd -M -s /bin/false "$u" 2>/dev/null || { skipped=$((skipped+1)); continue; }
         echo "$u:$p" | chpasswd
         chage -E "$(date -d "@$e" '+%Y-%m-%d')" -m 0 -M 99999 -I -1 "$u"
         grep -F "$u|" "$rdb" >> "$DB"
+        bw_rule_add "$u"
         restored=$((restored+1))
-    done < "$rdb"
+    done 3< "$rdb"
+    lock_release 9
     chmod 600 "$DB"
     rm -rf "$tmp"
-    log "RESTORE file=$f restored=$restored skipped=$skipped"
-    echo -e "${G}Restore done: $restored account(s) restored, $skipped skipped (already exist).${N}"
+    log "RESTORE file=$f restored=$restored reregistered=$rereg skipped=$skipped"
+    echo -e "${G}Restore done: $restored account(s) restored, $rereg re-registered, $skipped skipped.${N}"
     press_enter
 }
 
@@ -1676,21 +1983,48 @@ uninstall() {
     read -rp "Remove the manager? [y/N]: " ans
     [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "Cancelled."; press_enter; return; }
     read -rp "Also DELETE all managed SSH accounts? [y/N]: " ans2
-    if [ "$ans2" = "y" ] || [ "$ans2" = "Y" ]; then
-        managed_users | while read -r u; do pkill -u "$u" 2>/dev/null; userdel -r "$u" 2>/dev/null || userdel "$u" 2>/dev/null; done
+    local delete_accts=0
+    if [ "$ans2" = "y" ] || [ "$ans2" = "Y" ]; then delete_accts=1; fi
+    if [ "$delete_accts" = "1" ]; then
+        managed_users | while read -r u; do
+            bw_rule_del "$u" 2>/dev/null; bw_state_clean "$u" 2>/dev/null
+            pkill -u "$u" 2>/dev/null; userdel -r "$u" 2>/dev/null || userdel "$u" 2>/dev/null
+        done
+    else
+        # Keep the Linux accounts AND the data that describes them. Deleting
+        # users.db while keeping the accounts used to strand them as orphans
+        # with no way back; now a reinstall finds the same users.db/keys.txt
+        # and the kept accounts can be managed (or re-registered) again.
+        echo -e "${Y}Keeping the Linux accounts. users.db and keys.txt are KEPT in $CONF_DIR,${N}"
+        echo -e "${Y}so after a reinstall the kept accounts are managed again (or can be${N}"
+        echo -e "${Y}re-registered from the menu: Create User -> type the name -> Re-register).${N}"
+        managed_users | while read -r u; do bw_rule_del "$u" 2>/dev/null; bw_state_clean "$u" 2>/dev/null; done
     fi
-    systemctl disable --now kok-dnstt.service kok-dnstt-fw.service kok-dtproxy.service badvpn-udpgw.service udp-custom.service falconproxy.service zivpn.service dnstt.service >/dev/null 2>&1
-    rm -f /etc/systemd/system/badvpn-udpgw.service /etc/systemd/system/udp-custom.service /etc/systemd/system/falconproxy.service /etc/systemd/system/zivpn.service /etc/systemd/system/dnstt.service
+    systemctl disable --now dnstt.service kok-dtproxy.service badvpn-udpgw.service udp-custom.service falconproxy.service zivpn.service kok-dnstt.service kok-dnstt-fw.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/dnstt.service /etc/systemd/system/kok-dtproxy.service /etc/systemd/system/badvpn-udpgw.service /etc/systemd/system/udp-custom.service /etc/systemd/system/falconproxy.service /etc/systemd/system/zivpn.service /etc/systemd/system/kok-dnstt.service /etc/systemd/system/kok-dnstt-fw.service
+    systemctl daemon-reload 2>/dev/null
     dnstt_restore_resolved 2>/dev/null
-    rm -f /usr/local/bin/badvpn-udpgw /usr/local/bin/falconproxy /usr/local/bin/zivpn /etc/stunnel/kok.conf /etc/stunnel/kok.pem /etc/stunnel/kok.key /etc/stunnel/kok.crt /etc/nginx/conf.d/kok-ws-proxy.conf
+    rm -f /usr/local/bin/badvpn-udpgw /usr/local/bin/falconproxy /usr/local/bin/zivpn /usr/local/bin/dnstt-server /etc/stunnel/kok.conf /etc/stunnel/kok.pem /etc/stunnel/kok.key /etc/stunnel/kok.crt /etc/nginx/conf.d/kok-ws-proxy.conf
     rm -rf /root/udp /etc/zivpn /etc/falconproxy
-    systemctl disable --now kok-dnstt.service kok-dnstt-fw.service kok-dtproxy.service >/dev/null 2>&1
-    rm -f /etc/systemd/system/kok-dnstt.service /etc/systemd/system/kok-dnstt-fw.service /etc/systemd/system/kok-dtproxy.service /usr/local/bin/dnstt-server
     dnstt_fw_del 2>/dev/null
     torrent_off 2>/dev/null
+    rm -f "$CONF_DIR/torrent_block"
+    # drop the Restart=always overrides the watchdog installed
+    rm -f /etc/systemd/system/stunnel4.service.d/10-kok-restart.conf \
+          /etc/systemd/system/nginx.service.d/10-kok-restart.conf \
+          /etc/systemd/system/x-ui.service.d/10-kok-restart.conf \
+          /etc/systemd/system/ssh.service.d/10-kok-restart.conf \
+          /etc/systemd/system/sshd.service.d/10-kok-restart.conf
+    systemctl daemon-reload 2>/dev/null
     sed -i "\|^[[:space:]]*Banner[[:space:]]\+$BANNER_FILE|d" /etc/ssh/sshd_config 2>/dev/null
     rm -f /etc/cron.d/kok-manager /etc/cron.d/kok-autoreboot /usr/local/bin/menu /usr/local/bin/kok-genkey
-    rm -rf "$BASE_DIR" "$CONF_DIR"
+    rm -rf "$BASE_DIR"
+    if [ "$delete_accts" = "1" ]; then
+        rm -rf "$CONF_DIR"
+    else
+        echo -e "${G}Kept: $CONF_DIR/users.db and $CONF_DIR/keys.txt (accounts stay known to a later reinstall).${N}"
+    fi
+    rm -f "$LOG_FILE"
     echo -e "${G}KOK SSH Manager removed. Goodbye!${N}"
     exit 0
 }
