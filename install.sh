@@ -6,9 +6,8 @@
 #  Local mode (files next to install.sh):
 #    sudo bash install.sh
 #
-#  One-line mode (after you upload this folder to YOUR GitHub):
-#    Edit RAW_BASE below to your repo, then:
-#    curl -L -o install.sh "https://raw.githubusercontent.com/<you>/kok-manager/main/install.sh" \
+#  One-line mode (from the KOKOWNER/kok-manager repo):
+#    curl -L -o install.sh "https://raw.githubusercontent.com/KOKOWNER/kok-manager/main/install.sh" \
 #      && chmod +x install.sh && sudo ./install.sh
 # ============================================================
 
@@ -16,7 +15,7 @@ RAW_BASE="https://raw.githubusercontent.com/KOKOWNER/kok-manager/main"
 
 BASE_DIR="/usr/local/kok-manager"
 CONF_DIR="/etc/kok-manager"
-FILES="kok-menu.sh kok-expire.sh kok-limit.sh kok-genkey.sh"
+FILES="kok-menu.sh kok-expire.sh kok-limit.sh kok-genkey.sh kok-watchdog.sh"
 
 set -u
 
@@ -50,7 +49,7 @@ for f in $FILES; do
     fi
 done
 
-chmod +x "$BASE_DIR/kok-menu.sh" "$BASE_DIR/kok-expire.sh" "$BASE_DIR/kok-limit.sh" "$BASE_DIR/kok-genkey.sh"
+chmod +x "$BASE_DIR/kok-menu.sh" "$BASE_DIR/kok-expire.sh" "$BASE_DIR/kok-limit.sh" "$BASE_DIR/kok-genkey.sh" "$BASE_DIR/kok-watchdog.sh"
 ln -sf "$BASE_DIR/kok-menu.sh" /usr/local/bin/menu
 ln -sf "$BASE_DIR/kok-genkey.sh" /usr/local/bin/kok-genkey
 
@@ -75,10 +74,12 @@ fi
 chmod 600 "$CONF_DIR/keys.txt"
 touch "$CONF_DIR/users.db"; chmod 600 "$CONF_DIR/users.db"
 
-# --- cron: hourly expiry cleanup + per-minute login-limit check ---
+# --- cron: hourly expiry cleanup + per-minute login-limit check + watchdog ---
 cat > /etc/cron.d/kok-manager <<'EOF'
 7 * * * * root /usr/local/kok-manager/kok-expire.sh >/dev/null 2>&1
 * * * * * root /usr/local/kok-manager/kok-limit.sh >/dev/null 2>&1
+*/5 * * * * root /usr/local/kok-manager/kok-watchdog.sh >/dev/null 2>&1
+@reboot root /usr/local/kok-manager/kok-watchdog.sh >/dev/null 2>&1
 EOF
 chmod 644 /etc/cron.d/kok-manager
 
@@ -86,6 +87,9 @@ chmod 644 /etc/cron.d/kok-manager
 if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
 fi
+
+# --- watchdog: Restart=always overrides for sshd and any service already installed ---
+bash "$BASE_DIR/kok-watchdog.sh" --ensure-only >/dev/null 2>&1 || true
 
 echo "============================================================"
 echo " KOK SSH MANAGER installed successfully."
@@ -105,5 +109,10 @@ fi
 # --- first activation ---
 if [ ! -f "$CONF_DIR/.activated" ]; then
     echo
-    exec "$BASE_DIR/kok-menu.sh" </dev/tty
+    if [ -t 0 ]; then
+        exec "$BASE_DIR/kok-menu.sh" </dev/tty
+    else
+        # piped install (curl ... | bash) has no TTY: do not exec into the menu
+        echo "No terminal attached - run 'menu' to activate with your serial key."
+    fi
 fi
