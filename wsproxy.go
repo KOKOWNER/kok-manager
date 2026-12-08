@@ -29,6 +29,16 @@ var (
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+// maxFrameSize caps a single WebSocket frame. Without it a client could
+// announce a huge length and make readFrame allocate unbounded memory (OOM).
+const maxFrameSize = 1 << 20 // 1 MiB, far above any SSH traffic chunk
+
+// idleTimeout is how long a WebSocket connection may sit without sending a
+// frame before the proxy closes it. SSH clients send keepalives; a quiet
+// client is reaped and reconnects. Without a deadline an idle connection
+// (or a half-open one) would be held forever.
+const idleTimeout = 10 * time.Minute
+
 func acceptKey(key string) string {
 	h := sha1.New()
 	io.WriteString(h, key+wsGUID)
@@ -60,6 +70,9 @@ func readFrame(r *bufio.Reader) ([]byte, byte, error) {
 			return nil, 0, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
+	}
+	if length > maxFrameSize {
+		return nil, 0, fmt.Errorf("frame too large: %d bytes (max %d)", length, maxFrameSize)
 	}
 	var mask [4]byte
 	if masked {
@@ -114,6 +127,9 @@ func landing(profile string) string {
 
 func handleConn(client net.Conn, profile string) {
 	defer client.Close()
+	// The upgrade request must arrive promptly; a slowloris-style client
+	// must not hold a handler goroutine forever.
+	_ = client.SetReadDeadline(time.Now().Add(30 * time.Second))
 	br := bufio.NewReader(client)
 	// Read HTTP request line + headers.
 	var headers []string
@@ -164,6 +180,9 @@ func handleConn(client net.Conn, profile string) {
 	go func() {
 		defer once.Do(closeBoth)
 		for {
+			// Renew the read deadline for every frame: an idle client is
+			// reaped after idleTimeout instead of being held forever.
+			_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
 			payload, op, err := readFrame(br)
 			if err != nil {
 				return
@@ -186,6 +205,8 @@ func handleConn(client net.Conn, profile string) {
 	for {
 		n, err := backend.Read(buf)
 		if n > 0 {
+			// A stuck client must not block this loop forever.
+			_ = client.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if werr := writeFrame(client, 0x2, buf[:n]); werr != nil {
 				break
 			}
